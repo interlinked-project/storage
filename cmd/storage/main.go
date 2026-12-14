@@ -1,0 +1,174 @@
+// Command storage runs one copy of the storage, shows its state and sets the
+// limits its owner gives it. It is also a small client.
+//
+//	storage serve      settings come from the environment, see below
+//	storage status URL
+//	storage settings [-file F] [-cap-mb N] [-min-free N]
+//	storage put URL... <file        prints the blob's name
+//	storage get URL NAME >file
+//
+// serve reads ADDR, DATA and ACCESS (a JSON file with "writers", "copies" and
+// "files", read at every question), and, if set, STORE_SEED (64 hex, this
+// copy's key, to repair records), SELF_URL and SETTINGS. put signs with
+// STORE_SEED, whose key must be among the writers.
+package main
+
+import (
+	"context"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	storageclient "github.com/interlinked-project/storage/modules/client/storage"
+	"io"
+	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+
+	handler "github.com/interlinked-project/storage/modules/handler/storage"
+	"github.com/interlinked-project/storage/modules/service/storage"
+)
+
+const usage = "usage: storage serve|status|settings|put|get"
+
+// file is a Directory kept in a file the app or its owner writes.
+type file string
+
+func (f file) View(context.Context) (storage.View, error) {
+	var view storage.View
+	data, err := os.ReadFile(string(f))
+	if err != nil {
+		return view, err
+	}
+	return view, json.Unmarshal(data, &view)
+}
+
+// key is the key in STORE_SEED, or nil when it is not set.
+func key() (storage.Signer, error) {
+	text := os.Getenv("STORE_SEED")
+	if text == "" {
+		return nil, nil
+	}
+	seed, err := hex.DecodeString(text)
+	if err != nil {
+		return nil, errors.New("STORE_SEED must be 64 hex characters")
+	}
+	return storage.NewKey(seed)
+}
+
+func serve(ctx context.Context) error {
+	addr, data := os.Getenv("ADDR"), os.Getenv("DATA")
+	access := os.Getenv("ACCESS")
+	if addr == "" || data == "" || access == "" {
+		return errors.New("set ADDR, DATA and ACCESS")
+	}
+	who, err := key()
+	if err != nil {
+		return err
+	}
+	return handler.Serve(ctx, addr, data, file(access), who,
+		os.Getenv("SELF_URL"), os.Getenv("SETTINGS"))
+}
+
+func status(url string) error {
+	resp, err := http.Get(url + "/status")
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("the copy answered %s", resp.Status)
+	}
+	_, err = io.Copy(os.Stdout, resp.Body)
+	return err
+}
+
+// settings shows the limits, after changing those given.
+func settings(args []string) error {
+	flags := flag.NewFlagSet("settings", flag.ContinueOnError)
+	path := flags.String("file", os.Getenv("SETTINGS"), "the settings file")
+	capMB := flags.Int64("cap-mb", -1, "most to keep, in MB")
+	free := flags.Int("min-free", -1, "percent of the drive to leave free")
+	if err := flags.Parse(args); err != nil {
+		return err
+	}
+	if *path == "" {
+		return errors.New("give -file or set SETTINGS")
+	}
+	s, err := storage.LoadSettings(*path)
+	if err != nil {
+		return err
+	}
+	if *capMB >= 0 || *free >= 0 {
+		if *capMB >= 0 {
+			s.CapBytes = *capMB << 20
+		}
+		if *free >= 0 {
+			s.MinFreePercent = min(*free, 99)
+		}
+		if err := storage.SaveSettings(*path, s); err != nil {
+			return err
+		}
+	}
+	return json.NewEncoder(os.Stdout).Encode(s)
+}
+
+func put(ctx context.Context, urls []string) error {
+	who, err := key()
+	if err != nil {
+		return err
+	}
+	if who == nil {
+		return errors.New("set STORE_SEED")
+	}
+	data, err := io.ReadAll(os.Stdin)
+	if err != nil {
+		return err
+	}
+	name, err := storageclient.Replicas{URLs: urls, Who: who}.PutBlob(ctx, data)
+	if err == nil {
+		fmt.Println(name)
+	}
+	return err
+}
+
+func get(ctx context.Context, url, name string) error {
+	data, err := storageclient.Replicas{URLs: []string{url}}.Blob(ctx, name)
+	if err != nil {
+		return err
+	}
+	_, err = os.Stdout.Write(data)
+	return err
+}
+
+func run(ctx context.Context, args []string) error {
+	if len(args) == 0 {
+		return errors.New(usage)
+	}
+	switch command, rest := args[0], args[1:]; {
+	case command == "serve" && len(rest) == 0:
+		return serve(ctx)
+	case command == "status" && len(rest) == 1:
+		return status(rest[0])
+	case command == "settings":
+		return settings(rest)
+	case command == "put" && len(rest) > 0:
+		return put(ctx, rest)
+	case command == "get" && len(rest) == 2:
+		return get(ctx, rest[0], rest[1])
+	}
+	return errors.New(usage)
+}
+
+func main() {
+	ctx, stop := signal.NotifyContext(
+		context.Background(), os.Interrupt, syscall.SIGTERM,
+	)
+	defer stop()
+	if err := run(ctx, os.Args[1:]); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+}
