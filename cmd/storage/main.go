@@ -4,6 +4,9 @@
 //	storage serve      settings come from the environment, see below
 //	storage status URL
 //	storage settings [-file F] [-cap-mb N] [-min-free N]
+//	storage copy [-dir D] [-config F] show|page
+//	storage copy [-dir D] [-config F] set [-cap MB] [-min-free %]
+//	storage copy [-dir D] [-config F] move <folder>
 //	storage put URL... <file        prints the blob's name
 //	storage get URL NAME >file
 //
@@ -11,6 +14,9 @@
 // "files", read at every question), and, if set, STORE_SEED (64 hex, this
 // copy's key, to repair records), SELF_URL and SETTINGS. put signs with
 // STORE_SEED, whose key must be among the writers.
+//
+// copy is for the owner of a computer that runs a copy with Docker Compose. It
+// runs there, not in the container, which cannot change its own disk.
 package main
 
 import (
@@ -27,11 +33,13 @@ import (
 	"os/signal"
 	"syscall"
 
+	ownerpage "github.com/interlinked-project/storage/modules/handler/owner"
 	handler "github.com/interlinked-project/storage/modules/handler/storage"
+	"github.com/interlinked-project/storage/modules/service/owner"
 	"github.com/interlinked-project/storage/modules/service/storage"
 )
 
-const usage = "usage: storage serve|status|settings|put|get"
+const usage = "usage: storage serve|status|settings|copy|put|get"
 
 // file is a Directory kept in a file the app or its owner writes.
 type file string
@@ -143,6 +151,66 @@ func get(ctx context.Context, url, name string) error {
 	return err
 }
 
+const pageAddr = "127.0.0.1:8211"
+
+// copyOnThisComputer is what the owner does with the copy running here.
+func copyOnThisComputer(args []string) error {
+	flags := flag.NewFlagSet("copy", flag.ContinueOnError)
+	dir := flags.String("dir", ".", "the folder with the Compose files")
+	config := flags.String(
+		"config", "storage-settings/copy.json", "how the copy runs",
+	)
+	if err := flags.Parse(args); err != nil {
+		return err
+	}
+	c, err := owner.Load(*dir, *config)
+	if err != nil {
+		return err
+	}
+	switch args = flags.Args(); {
+	case len(args) == 1 && args[0] == "show":
+		return show(c)
+	case len(args) == 1 && args[0] == "page":
+		fmt.Println("Storage page: http://" + pageAddr)
+		return ownerpage.Serve(c, pageAddr)
+	case len(args) == 2 && args[0] == "move":
+		return c.Move(args[1])
+	case len(args) > 0 && args[0] == "set":
+		set := flag.NewFlagSet("set", flag.ContinueOnError)
+		capMB := set.String("cap", "", "most the copy keeps, in MB")
+		margin := set.String(
+			"min-free", "", "percent of the drive to leave free",
+		)
+		if err := set.Parse(args[1:]); err != nil {
+			return err
+		}
+		return c.Set(*capMB, *margin)
+	}
+	return errors.New("copy show | page | set | move <folder>")
+}
+
+func show(c *owner.Copy) error {
+	s, err := c.Show()
+	if err != nil {
+		return err
+	}
+	if s.Folder == "" {
+		s.Folder = "a Docker volume (move it to choose a folder)"
+	}
+	fmt.Printf(
+		"folder    %s\nused      %s of %s\nkept free %d%% of the drive\n",
+		s.Folder, owner.Size(s.Used), owner.Size(s.CapBytes),
+		s.MinFreePercent,
+	)
+	if s.Total > 0 {
+		fmt.Printf(
+			"drive     %s free of %s\n",
+			owner.Size(s.Free), owner.Size(s.Total),
+		)
+	}
+	return nil
+}
+
 func run(ctx context.Context, args []string) error {
 	if len(args) == 0 {
 		return errors.New(usage)
@@ -154,6 +222,8 @@ func run(ctx context.Context, args []string) error {
 		return status(rest[0])
 	case command == "settings":
 		return settings(rest)
+	case command == "copy":
+		return copyOnThisComputer(rest)
 	case command == "put" && len(rest) > 0:
 		return put(ctx, rest)
 	case command == "get" && len(rest) == 2:

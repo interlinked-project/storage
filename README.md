@@ -61,6 +61,31 @@ storage status http://127.0.0.1:8080
 storage settings -file settings.json -cap-mb 500 -min-free 10
 ```
 
+A copy run with Docker Compose can also be moved to another folder or disk,
+from the computer itself. Say how it runs in `storage-settings/copy.json`,
+beside the Compose files:
+
+```json
+{
+  "env_file": ".env",
+  "folder_key": "STORE_DIR",
+  "project": "myapp",
+  "service": "store",
+  "compose_files": ["compose.yaml"],
+  "status": "http://127.0.0.1:8080",
+  "settings": "storage-settings/storage.json"
+}
+```
+
+The service mounts `${STORE_DIR:-store}:/data`.
+
+```sh
+storage copy show
+storage copy set -cap 500 -min-free 10
+storage copy move /mnt/disk/store   # an empty or new folder
+storage copy page                   # http://127.0.0.1:8211, this computer only
+```
+
 The command is also a small client:
 
 ```sh
@@ -104,6 +129,8 @@ err = files.PutRecord(ctx, id, storage.Record{Rev: 1, Data: sealed})
 |---|---|
 | `modules/client/storage` | the client |
 | `modules/handler/storage` | one copy's server |
+| `modules/handler/owner` | the Storage page |
+| `modules/service/owner` | what the owner of a computer does with a copy |
 | `modules/service/storage` | the types both share, keys and settings |
 | `modules/internal` | signing, file layout and helpers |
 | `cmd/storage` | the command |
