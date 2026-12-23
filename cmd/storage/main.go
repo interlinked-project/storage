@@ -34,6 +34,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"github.com/interlinked-project/storage/modules/client/directory"
 	storageclient "github.com/interlinked-project/storage/modules/client/storage"
 	"io"
 	"net/http"
@@ -77,14 +78,18 @@ func key() (storage.Signer, error) {
 func serve(ctx context.Context) error {
 	addr, data := os.Getenv("ADDR"), os.Getenv("DATA")
 	access := os.Getenv("ACCESS")
-	if addr == "" || data == "" || access == "" {
-		return errors.New("set ADDR, DATA and ACCESS")
+	if addr == "" || data == "" || (access == "" && os.Getenv("DIRECTORY_URL") == "") {
+		return errors.New("set ADDR, DATA and ACCESS (a file) or DIRECTORY_URL (the app)")
 	}
 	who, err := key()
 	if err != nil {
 		return err
 	}
-	return handler.Serve(ctx, addr, data, file(access), who,
+	app, err := directoryOf(access)
+	if err != nil {
+		return err
+	}
+	return handler.Serve(ctx, addr, data, app, who,
 		os.Getenv("SELF_URL"), os.Getenv("SETTINGS"))
 }
 
@@ -274,4 +279,16 @@ func main() {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
+}
+
+// directoryOf is the app: asked over HTTP when DIRECTORY_URL is set (with
+// DIRECTORY_TOKEN), else read from the ACCESS file.
+func directoryOf(access string) (storage.Directory, error) {
+	if address := os.Getenv("DIRECTORY_URL"); address != "" {
+		if access != "" {
+			return nil, errors.New("set ACCESS or DIRECTORY_URL, not both")
+		}
+		return directory.New(address, os.Getenv("DIRECTORY_TOKEN"))
+	}
+	return file(access), nil
 }

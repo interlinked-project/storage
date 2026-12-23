@@ -93,6 +93,27 @@ STORE_SEED=<seed> storage put http://127.0.0.1:8080 <photo.jpg
 storage get http://127.0.0.1:8080 <name> >photo.jpg
 ```
 
+## Run it as its own program
+
+A copy can run on its own, as the image `ghcr.io/interlinked-project/storage`
+(built by the workflow in this repository), so that an app does not carry the
+storage inside its own image and changes to one do not rebuild the other. The
+app keeps the rules; the copy asks it. Two ways to tell the copy:
+
+- `ACCESS=/path/access.json`: a file with `writers`, `copies` and `files`.
+- `DIRECTORY_URL=http://app:8080/directory` and `DIRECTORY_TOKEN`: the copy
+  asks the app, which answers the same JSON (the package
+  `modules/client/directory` has `Serve` for an app written in Go). The answer
+  is used for 5 seconds without asking again, and for 5 minutes more if the app
+  does not answer; after that the copy stops taking writes, rather than trust a
+  list that may be out of date. Keep this address on a private network, and
+  send the token, which the copy sends as a bearer token and never follows to
+  another address.
+
+Other settings: `ADDR` (default `:8080`), `DATA` (default `/data`), `STORE_SEED`,
+`SELF_URL`, `SETTINGS`, `STORE_S3`. An app that prefers can still link the
+library and call `handler.Serve` with its own Directory, as before.
+
 ## Keep the files in an S3 bucket
 
 Instead of a folder, a copy can keep its files in a bucket of any service that
