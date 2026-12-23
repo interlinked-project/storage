@@ -2,8 +2,6 @@ package storage
 
 import (
 	"net/http"
-	"os"
-	"path/filepath"
 	"time"
 
 	"github.com/interlinked-project/storage/modules/internal"
@@ -32,8 +30,8 @@ func (s *server) status(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		out.FilesExpected++
-		if _, err := os.Stat(
-			filepath.Join(s.dir, internal.Blobs, name),
+		if _, err := s.store.Size(
+			r.Context(), internal.Blobs, name,
 		); err == nil {
 			out.FilesHeld++
 		} else {

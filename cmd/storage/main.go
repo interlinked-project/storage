@@ -3,10 +3,11 @@
 //
 //	storage serve      settings come from the environment, see below
 //	storage status URL
-//	storage settings [-file F] [-cap-mb N] [-min-free N]
+//	storage settings [-file F] [-cap-mb N] [-min-free N] [S3 flags]
 //	storage copy [-dir D] [-config F] show|page
 //	storage copy [-dir D] [-config F] set [-cap MB] [-min-free %]
 //	storage copy [-dir D] [-config F] move <folder>
+//	storage copy [-dir D] [-config F] s3 set|off|check [S3 flags]
 //	storage put URL... <file        prints the blob's name
 //	storage get URL NAME >file
 //
@@ -14,6 +15,12 @@
 // "files", read at every question), and, if set, STORE_SEED (64 hex, this
 // copy's key, to repair records), SELF_URL and SETTINGS. put signs with
 // STORE_SEED, whose key must be among the writers.
+//
+// S3 flags: -s3-endpoint URL -s3-region R -s3-bucket B [-s3-prefix P]
+// -s3-access-key K, and the secret key in STORE_S3_SECRET (or -s3-secret-stdin),
+// never on the command line. -s3-off goes back to a folder, -s3-check tries the
+// bucket. The copy reads the bucket when it starts: settings only saves it,
+// copy s3 set also copies the files, restarts the copy and checks it.
 //
 // copy is for the owner of a computer that runs a copy with Docker Compose. It
 // runs there, not in the container, which cannot change its own disk.
@@ -99,6 +106,7 @@ func settings(args []string) error {
 	path := flags.String("file", os.Getenv("SETTINGS"), "the settings file")
 	capMB := flags.Int64("cap-mb", -1, "most to keep, in MB")
 	free := flags.Int("min-free", -1, "percent of the drive to leave free")
+	s3 := addS3Flags(flags)
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
@@ -109,7 +117,24 @@ func settings(args []string) error {
 	if err != nil {
 		return err
 	}
-	if *capMB >= 0 || *free >= 0 {
+	changed := *capMB >= 0 || *free >= 0 || s3.given() || *s3.off
+	if *s3.check {
+		cfg, err := s3.settings(s.S3)
+		if err != nil {
+			return err
+		}
+		return checkBucket(context.Background(), cfg)
+	}
+	if changed {
+		if *s3.off {
+			s.S3 = nil
+		} else if s3.given() {
+			cfg, err := s3.settings(s.S3)
+			if err != nil {
+				return err
+			}
+			s.S3 = &cfg
+		}
 		if *capMB >= 0 {
 			s.CapBytes = *capMB << 20
 		}
@@ -120,7 +145,10 @@ func settings(args []string) error {
 			return err
 		}
 	}
-	return json.NewEncoder(os.Stdout).Encode(s)
+	if changed && (s3.given() || *s3.off) {
+		fmt.Fprintln(os.Stderr, "the copy reads the bucket when it starts: restart it")
+	}
+	return json.NewEncoder(os.Stdout).Encode(masked(s))
 }
 
 func put(ctx context.Context, urls []string) error {
@@ -173,6 +201,8 @@ func copyOnThisComputer(args []string) error {
 	case len(args) == 1 && args[0] == "page":
 		fmt.Println("Storage page: http://" + pageAddr)
 		return ownerpage.Serve(c, pageAddr)
+	case len(args) > 0 && args[0] == "s3":
+		return copyS3(context.Background(), c, args[1:])
 	case len(args) == 2 && args[0] == "move":
 		return c.Move(args[1])
 	case len(args) > 0 && args[0] == "set":
@@ -186,7 +216,7 @@ func copyOnThisComputer(args []string) error {
 		}
 		return c.Set(*capMB, *margin)
 	}
-	return errors.New("copy show | page | set | move <folder>")
+	return errors.New("copy show | page | set | move <folder> | s3 set|off|check")
 }
 
 func show(c *owner.Copy) error {
@@ -194,11 +224,13 @@ func show(c *owner.Copy) error {
 	if err != nil {
 		return err
 	}
-	if s.Folder == "" {
+	if s.Bucket != "" {
+		s.Folder = s.Bucket
+	} else if s.Folder == "" {
 		s.Folder = "a Docker volume (move it to choose a folder)"
 	}
 	fmt.Printf(
-		"folder    %s\nused      %s of %s\nkept free %d%% of the drive\n",
+		"keeps in  %s\nused      %s of %s\nkept free %d%% of the drive\n",
 		s.Folder, owner.Size(s.Used), owner.Size(s.CapBytes),
 		s.MinFreePercent,
 	)

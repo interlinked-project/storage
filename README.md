@@ -93,6 +93,49 @@ STORE_SEED=<seed> storage put http://127.0.0.1:8080 <photo.jpg
 storage get http://127.0.0.1:8080 <name> >photo.jpg
 ```
 
+## Keep the files in an S3 bucket
+
+Instead of a folder, a copy can keep its files in a bucket of any service that
+speaks the S3 protocol: Amazon S3, MinIO, Cloudflare R2, Backblaze B2, Wasabi.
+It needs a bucket, an access key and a secret key that may read, write and list
+in it. The endpoint must be https (http only for MinIO on the same computer).
+
+On the computer that runs the copy with Docker Compose, from the folder with the
+Compose files. The secret key goes in the environment, never on the command
+line:
+
+```sh
+storage copy s3 check -s3-endpoint https://s3.eu-west-1.amazonaws.com \
+  -s3-region eu-west-1 -s3-bucket my-bucket -s3-prefix copy-one \
+  -s3-access-key AKIA... -s3-secret-stdin
+storage copy s3 set   <the same flags>   # copies the files, restarts the copy
+storage copy s3 off                      # back to a folder or volume
+```
+
+`check` writes, reads back and lists a small file. `set` first checks the
+bucket, copies every file into it and reads each back, then saves the settings
+and restarts the copy, and goes back to the old settings if the copy does not
+come up seeing the files. The old files stay on the disk. The same is on the
+Storage page (`storage copy page`), under "S3 bucket"; the secret key field is
+write-only.
+
+On a copy run without Compose, `storage settings -file settings.json` takes the
+same `-s3-...` flags (and `-s3-off`, `-s3-check`) and only saves them: the
+copy reads the bucket when it starts.
+
+Good to know:
+
+- A copy keeps blobs under `PREFIX/blobs/` and records under
+  `PREFIX/progress/`. One bucket folder belongs to one copy: two copies must
+  not share a folder.
+- The cap (`-cap-mb`) still limits what the copy takes. A bucket has no drive,
+  so the free-space margin does not apply.
+- The secret key is kept in the settings file, readable only by its owner. The
+  Storage page and `settings` never show it.
+- The storage encrypts nothing: whoever runs the bucket can read and delete
+  every file. A bucket is one provider's disk, so it is best as one copy among
+  several on different providers.
+
 ## Use it from Go
 
 ```sh

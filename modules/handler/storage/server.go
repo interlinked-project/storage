@@ -4,14 +4,12 @@ package storage
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
-	"io/fs"
 	"log/slog"
 	"net/http"
-	"os"
-	"path/filepath"
 	"slices"
 	"sync"
 	"time"
@@ -24,8 +22,8 @@ import (
 const maxFile = 6 << 20 // a sealed file of up to 5 MB, with room
 
 type server struct {
-	dir string
-	app storage.Directory
+	store storage.Backend
+	app   storage.Directory
 	// who signs requests to the other copies when repairing; none means only
 	// blobs are repaired, which anyone may read
 	who storage.Signer
@@ -53,11 +51,18 @@ func Handler(
 func newServer(
 	dir string, app storage.Directory, who storage.Signer, self string,
 ) *server {
-	used, err := storage.Used(dir)
+	return newServerOn(storage.Disk{Dir: dir}, app, who, self)
+}
+
+// newServerOn is a copy that keeps its files in store.
+func newServerOn(
+	store storage.Backend, app storage.Directory, who storage.Signer, self string,
+) *server {
+	used, err := storage.UsedOn(context.Background(), store)
 	if err != nil {
 		slog.Error("cannot add up what is kept", "error", err)
 	}
-	return &server{dir: dir, app: app, who: who, self: self, used: used}
+	return &server{store: store, app: app, who: who, self: self, used: used}
 }
 
 func (s *server) handler() http.Handler {
@@ -104,22 +109,22 @@ func fail(w http.ResponseWriter, what string, err error) {
 	http.Error(w, what, http.StatusInternalServerError)
 }
 
-// path is where a named file is kept, or false after refusing the name.
-func (s *server) path(
-	w http.ResponseWriter, r *http.Request, kind string,
-) (string, bool) {
+// requestName is the name in the request, or false after refusing it.
+func requestName(w http.ResponseWriter, r *http.Request) (string, bool) {
 	name := r.PathValue("name")
 	if !internal.ValidName.MatchString(name) {
 		http.Error(w, "bad name", http.StatusBadRequest)
 		return "", false
 	}
-	return filepath.Join(s.dir, kind, name), true
+	return name, true
 }
 
-func send(w http.ResponseWriter, r *http.Request, path string) {
-	data, err := os.ReadFile(path)
+func (s *server) send(
+	w http.ResponseWriter, r *http.Request, kind, name string,
+) {
+	data, err := s.store.Get(r.Context(), kind, name)
 	switch {
-	case errors.Is(err, fs.ErrNotExist):
+	case errors.Is(err, storage.ErrNotFound):
 		http.NotFound(w, r)
 	case err != nil:
 		fail(w, "cannot read", err)
@@ -130,21 +135,21 @@ func send(w http.ResponseWriter, r *http.Request, path string) {
 }
 
 func (s *server) getBlob(w http.ResponseWriter, r *http.Request) {
-	if path, ok := s.path(w, r, internal.Blobs); ok {
-		send(w, r, path)
+	if name, ok := requestName(w, r); ok {
+		s.send(w, r, internal.Blobs, name)
 	}
 }
 
 func (s *server) putBlob(w http.ResponseWriter, r *http.Request, body []byte) {
-	path, ok := s.path(w, r, internal.Blobs)
+	name, ok := requestName(w, r)
 	if !ok {
 		return
 	}
-	if storage.HashHex(body) != r.PathValue("name") {
+	if storage.HashHex(body) != name {
 		http.Error(w, "bad file", http.StatusBadRequest)
 		return
 	}
-	switch err := s.keepBlob(path, body); {
+	switch err := s.keepBlob(r.Context(), name, body); {
 	case errors.Is(err, errFull):
 		http.Error(w, errFull.Error(), http.StatusInsufficientStorage)
 	case err != nil:
@@ -153,25 +158,30 @@ func (s *server) putBlob(w http.ResponseWriter, r *http.Request, body []byte) {
 }
 
 // keepBlob writes a blob, unless it is already kept.
-func (s *server) keepBlob(path string, body []byte) error {
+func (s *server) keepBlob(
+	ctx context.Context, name string, body []byte,
+) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if _, err := os.Stat(path); err == nil {
+	switch _, err := s.store.Size(ctx, internal.Blobs, name); {
+	case err == nil:
 		return nil
+	case !errors.Is(err, storage.ErrNotFound):
+		return err
 	}
-	return s.write(path, body, true)
+	return s.write(ctx, internal.Blobs, name, body, true)
 }
 
 func (s *server) getRecord(w http.ResponseWriter, r *http.Request, _ []byte) {
-	if path, ok := s.path(w, r, internal.Records); ok {
-		send(w, r, path)
+	if name, ok := requestName(w, r); ok {
+		s.send(w, r, internal.Records, name)
 	}
 }
 
 func (s *server) putRecord(
 	w http.ResponseWriter, r *http.Request, body []byte,
 ) {
-	path, ok := s.path(w, r, internal.Records)
+	name, ok := requestName(w, r)
 	if !ok {
 		return
 	}
@@ -181,7 +191,7 @@ func (s *server) putRecord(
 		http.Error(w, "bad record", http.StatusBadRequest)
 		return
 	}
-	switch err := s.keepRecord(path, body, next); {
+	switch err := s.keepRecord(r.Context(), name, body, next); {
 	case errors.Is(err, errNewerHeld):
 		http.Error(w, "a newer revision is held", http.StatusConflict)
 	case errors.Is(err, errFull):
@@ -196,13 +206,13 @@ var errNewerHeld = errors.New("a newer revision is held")
 // keepRecord writes a record unless one of the same or a later
 // revision is already held.
 func (s *server) keepRecord(
-	path string, body []byte, next storage.Record,
+	ctx context.Context, name string, body []byte, next storage.Record,
 ) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	old, err := os.ReadFile(path)
+	old, err := s.store.Get(ctx, internal.Records, name)
 	switch {
-	case errors.Is(err, fs.ErrNotExist):
+	case errors.Is(err, storage.ErrNotFound):
 	case err != nil:
 		return err
 	case bytes.Equal(old, body):
@@ -216,20 +226,18 @@ func (s *server) keepRecord(
 			return errNewerHeld
 		}
 	}
-	return s.write(path, body, false)
+	return s.write(ctx, internal.Records, name, body, false)
 }
 
-func (s *server) list(w http.ResponseWriter, _ *http.Request, _ []byte) {
-	entries, err := os.ReadDir(filepath.Join(s.dir, internal.Records))
-	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+func (s *server) list(w http.ResponseWriter, r *http.Request, _ []byte) {
+	entries, err := s.store.List(r.Context(), internal.Records)
+	if err != nil {
 		fail(w, "cannot list", err)
 		return
 	}
 	names := []string{}
 	for _, e := range entries {
-		if internal.ValidName.MatchString(e.Name()) {
-			names = append(names, e.Name())
-		}
+		names = append(names, e.Name)
 	}
 	httpx.WriteJSON(w, names)
 }

@@ -22,6 +22,9 @@ type Settings struct {
 	CapBytes int64 `json:"cap_bytes"`
 	// MinFreePercent of the drive is left free: below it nothing is written
 	MinFreePercent int `json:"min_free_percent"`
+	// S3, when set, is where the copy keeps its files instead of a folder. The
+	// copy reads it when it starts, so a change needs a restart.
+	S3 *S3Settings `json:"s3,omitempty"`
 }
 
 // LoadSettings reads the settings file. No path or no file means the defaults.
@@ -38,7 +41,7 @@ func LoadSettings(path string) (Settings, error) {
 		err = json.Unmarshal(data, &s)
 	}
 	if err != nil || s.CapBytes < 0 || s.MinFreePercent < 0 ||
-		s.MinFreePercent > 99 {
+		s.MinFreePercent > 99 || (s.S3 != nil && s.S3.Valid() != nil) {
 		return Settings{
 			CapBytes: DefaultCap,
 		}, errors.New("the storage settings file is not valid: " + path)

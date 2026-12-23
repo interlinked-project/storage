@@ -126,6 +126,7 @@ func (c *Copy) status() (storage.Status, error) {
 type State struct {
 	storage.Settings
 	Folder      string // "" while it is a Docker volume
+	Bucket      string // where the files are, "" while they are not in a bucket
 	Used        int64
 	Free, Total int64 // of the drive, 0 while it is a Docker volume
 }
@@ -136,6 +137,14 @@ func (c *Copy) Show() (State, error) {
 	var err error
 	s.Settings, err = storage.LoadSettings(c.path(c.Settings))
 	if err != nil {
+		return s, err
+	}
+	if s.S3 != nil {
+		if bucket, err := storage.NewS3(*s.S3); err == nil {
+			s.Bucket = bucket.Describe()
+		}
+		status, err := c.status()
+		s.Used = status.Used
 		return s, err
 	}
 	if s.Folder, err = c.Folder(); err != nil {
@@ -186,6 +195,10 @@ func (c *Copy) Set(capMB, margin string) error {
 // Move copies the files to another folder, checks every one, then points the
 // copy there. The other copies serve meanwhile. The old files stay.
 func (c *Copy) Move(to string) (err error) {
+	if set, err := storage.LoadSettings(c.path(c.Settings)); err == nil &&
+		set.S3 != nil {
+		return errors.New("the files are in a bucket: switch back to a disk first")
+	}
 	if to, err = filepath.Abs(to); err != nil {
 		return err
 	}

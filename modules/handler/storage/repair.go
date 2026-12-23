@@ -6,8 +6,6 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
-	"os"
-	"path/filepath"
 	"slices"
 	"time"
 
@@ -67,8 +65,7 @@ func (s *server) fetchBlob(
 	if !internal.ValidName.MatchString(name) {
 		return nil
 	}
-	path := filepath.Join(s.dir, internal.Blobs, name)
-	if _, err := os.Stat(path); err == nil {
+	if _, err := s.store.Size(ctx, internal.Blobs, name); err == nil {
 		return nil
 	}
 	for _, peer := range peers {
@@ -79,7 +76,7 @@ func (s *server) fetchBlob(
 			Out:    &data,
 		})
 		if err == nil && storage.HashHex(data) == name {
-			return s.keepBlob(path, data)
+			return s.keepBlob(ctx, name, data)
 		}
 	}
 	return errors.New("no copy holds blob " + name[:8])
@@ -115,7 +112,7 @@ func (s *server) fetchRecord(ctx context.Context, peer string) error {
 			continue
 		}
 		if err := s.keepRecord(
-			filepath.Join(s.dir, internal.Records, name), body, file,
+			ctx, name, body, file,
 		); err != nil && !errors.Is(err, errNewerHeld) {
 			failed = append(failed, err)
 		}
@@ -135,8 +132,19 @@ func Serve(
 	who storage.Signer,
 	self, settings string,
 ) error {
-	s := newServer(dir, app, who, self)
+	set, err := storage.LoadSettings(settings)
+	if err != nil {
+		return err // a bucket that is mistyped must not become a folder
+	}
+	var store storage.Backend = storage.Disk{Dir: dir}
+	if set.S3 != nil {
+		if store, err = storage.NewS3(*set.S3); err != nil {
+			return err
+		}
+	}
+	s := newServerOn(store, app, who, self)
 	s.settings = settings
+	slog.Info("keeping files in", "where", store.Describe())
 	go s.Run(ctx, RepairEvery)
 	return httpx.Serve(ctx, addr, s.handler())
 }

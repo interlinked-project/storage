@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"context"
 	"errors"
 	"github.com/interlinked-project/storage/modules/internal"
 	storage "github.com/interlinked-project/storage/modules/service/storage"
@@ -17,20 +18,18 @@ func TestLimits(t *testing.T) {
 	); err != nil {
 		t.Fatal(err)
 	}
-	blob, record := filepath.Join(
-		dir, internal.Blobs, "a",
-	), filepath.Join(dir, internal.Records, "b")
-	if err := s.write(blob, []byte("12345678"), true); err != nil {
+	ctx := context.Background()
+	if err := s.write(ctx, internal.Blobs, "a", []byte("12345678"), true); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.write(
-		filepath.Join(dir, internal.Blobs, "c"), []byte("123"), true,
+		ctx, internal.Blobs, "c", []byte("123"), true,
 	); !errors.Is(err, errFull) {
 		t.Fatal("a lesson file past the cap:", err)
 	}
 	// a full copy still records purchases, and a rewrite counts its difference
 	for _, data := range []string{"12345", "1234567", "12"} {
-		if err := s.write(record, []byte(data), false); err != nil {
+		if err := s.write(ctx, internal.Records, "b", []byte(data), false); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -42,7 +41,7 @@ func TestLimits(t *testing.T) {
 	); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.write(record, []byte("123"), false); !errors.Is(err, errFull) {
+	if err := s.write(ctx, internal.Records, "b", []byte("123"), false); !errors.Is(err, errFull) {
 		t.Fatal("below the free-space margin:", err)
 	}
 }

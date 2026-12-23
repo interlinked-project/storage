@@ -2,7 +2,9 @@
 package owner
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"html/template"
 	"net/http"
 	"path/filepath"
@@ -11,6 +13,7 @@ import (
 	"time"
 
 	"github.com/interlinked-project/storage/modules/service/owner"
+	"github.com/interlinked-project/storage/modules/service/storage"
 )
 
 var page = template.Must(template.New("storage").Funcs(template.FuncMap{
@@ -23,14 +26,14 @@ var page = template.Must(template.New("storage").Funcs(template.FuncMap{
 {{with .Problem}}<p role="alert"><strong>{{.}}</strong></p>{{end}}
 {{with .Saved}}<p role="status">Saved.</p>{{end}}
 <p>Now keeps its files in:
-<code>{{or .Folder "a Docker volume (move it to choose a folder)"}}</code></p>
+<code>{{or .Bucket (or .Folder "a Docker volume (move it to choose a folder)")}}</code></p>
 <p>Used: {{size .Used}} of {{size .CapBytes}}</p>
 {{if .Total}}<p>Drive: {{size .Free}} free of {{size .Total}}</p>{{end}}
 <form method="post" action="/set">
-<p><label>Folder
+{{if not .Bucket}}<p><label>Folder
 <input name="folder" size="50" value="{{.Folder}}"></label><br>
 A new folder, on this disk or another, gets a copy of the files; the copy
-stops for a moment.</p>
+stops for a moment.</p>{{end}}
 <p><label>Most it may keep, MB
 <input name="cap" inputmode="numeric" value="{{mb .CapBytes}}"></label></p>
 <p><label>Leave free on the drive, %
@@ -39,6 +42,28 @@ stops for a moment.</p>
 <p><button>Save</button></p>
 </form>
 <p>Changing these never deletes files.</p>
+<h2>S3 bucket</h2>
+<p>Keep the files in a bucket of any S3 service (Amazon, MinIO, Cloudflare R2,
+Backblaze B2) instead of on a disk. Encrypted by the app if private, but the
+service's owner can read and delete them.</p>
+<form method="post" action="/s3" autocomplete="off">
+<p><label>Endpoint
+<input name="endpoint" size="50" placeholder="https://s3.eu-west-1.amazonaws.com"
+value="{{with .S3}}{{.Endpoint}}{{end}}"></label></p>
+<p><label>Region <input name="region" value="{{with .S3}}{{.Region}}{{end}}"></label>
+<label>Bucket <input name="bucket" value="{{with .S3}}{{.Bucket}}{{end}}"></label>
+<label>Folder in it <input name="prefix" value="{{with .S3}}{{.Prefix}}{{end}}"></label></p>
+<p><label>Access key
+<input name="access_key" value="{{with .S3}}{{.AccessKey}}{{end}}"></label><br>
+<label>Secret key
+<input name="secret_key" type="password" autocomplete="new-password"
+placeholder="{{if .S3}}unchanged{{end}}"></label></p>
+<p><button name="action" value="check">Try the bucket</button>
+<button name="action" value="use">Use this bucket</button>
+{{if .S3}}<button name="action" value="disk">Back to a disk</button>{{end}}</p>
+<p>Using a bucket copies the files there first, checks them, and restarts the
+copy. The old files stay where they were.</p>
+</form>
 </body></html>`))
 
 // Handler serves the page at host only. It refuses a request that names another
@@ -83,6 +108,21 @@ func Handler(c *owner.Copy, host string) http.Handler {
 		}
 		http.Redirect(w, r, "/?saved", http.StatusSeeOther)
 	})
+	mux.HandleFunc("POST /s3", func(w http.ResponseWriter, r *http.Request) {
+		r.Body = http.MaxBytesReader(w, r.Body, 1<<12)
+		changing.Lock()
+		defer changing.Unlock()
+		err := s3Action(r.Context(), c, r)
+		if errors.Is(err, errChecked) {
+			render(w, "The bucket works.", false)
+			return
+		}
+		if err != nil {
+			render(w, err.Error(), false)
+			return
+		}
+		http.Redirect(w, r, "/?saved", http.StatusSeeOther)
+	})
 	protected := http.NewCrossOriginProtection().Handler(mux)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Host != host {
@@ -91,6 +131,47 @@ func Handler(c *owner.Copy, host string) http.Handler {
 		}
 		protected.ServeHTTP(w, r)
 	})
+}
+
+var errChecked = errors.New("the bucket works")
+
+// s3Action does what the bucket form asked. The secret key is taken from the
+// form, or left as it is when the field is empty.
+func s3Action(ctx context.Context, c *owner.Copy, r *http.Request) error {
+	if r.PostFormValue("action") == "disk" {
+		return c.UseDisk()
+	}
+	set, err := storage.LoadSettings(filepath.Join(c.Dir, c.Settings))
+	if err != nil {
+		return err
+	}
+	cfg := storage.S3Settings{}
+	if set.S3 != nil {
+		cfg.SecretKey = set.S3.SecretKey
+	}
+	for dst, field := range map[*string]string{
+		&cfg.Endpoint: "endpoint", &cfg.Region: "region", &cfg.Bucket: "bucket",
+		&cfg.Prefix: "prefix", &cfg.AccessKey: "access_key",
+	} {
+		*dst = strings.TrimSpace(r.PostFormValue(field))
+	}
+	if secret := r.PostFormValue("secret_key"); secret != "" {
+		cfg.SecretKey = strings.TrimSpace(secret)
+	}
+	if err := cfg.Valid(); err != nil {
+		return err
+	}
+	if r.PostFormValue("action") == "check" {
+		bucket, err := storage.NewS3(cfg)
+		if err != nil {
+			return err
+		}
+		if err := bucket.Check(ctx); err != nil {
+			return fmt.Errorf("the bucket does not work: %w", err)
+		}
+		return errChecked
+	}
+	return c.UseS3(ctx, cfg)
 }
 
 func move(c *owner.Copy, to string) error {
