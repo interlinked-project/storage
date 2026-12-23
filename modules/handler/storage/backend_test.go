@@ -85,7 +85,7 @@ func TestACopyWorksOnAnyBackend(t *testing.T) {
 	if len(store.files) != 2 {
 		t.Fatalf("the backend holds %d files: %v", len(store.files), store.files)
 	}
-	if s.used != int64(len("a lesson"))+int64(len(store.files["progress/"+name])) {
-		t.Errorf("running total %d", s.used)
+	if s.used.Load() != int64(len("a lesson"))+int64(len(store.files["progress/"+name])) {
+		t.Errorf("running total %d", s.used.Load())
 	}
 }

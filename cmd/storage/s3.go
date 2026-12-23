@@ -104,7 +104,7 @@ func checkBucket(ctx context.Context, cfg storage.S3Settings) error {
 // copyS3 is: storage copy s3 set|off|check
 func copyS3(ctx context.Context, c *owner.Copy, args []string) error {
 	if len(args) == 0 {
-		return errors.New("copy s3 set | off | check")
+		return errors.New("copy s3 enable | set | off | check")
 	}
 	flags := flag.NewFlagSet("s3", flag.ContinueOnError)
 	named := addS3Flags(flags)
@@ -116,8 +116,10 @@ func copyS3(ctx context.Context, c *owner.Copy, args []string) error {
 		return err
 	}
 	switch args[0] {
+	case "enable":
+		return c.EnableS3()
 	case "off":
-		return c.UseDisk()
+		return c.UseDisk(ctx)
 	case "set", "check":
 		cfg, err := named.settings(set.S3)
 		if err != nil {
@@ -128,5 +130,5 @@ func copyS3(ctx context.Context, c *owner.Copy, args []string) error {
 		}
 		return c.UseS3(ctx, cfg)
 	}
-	return errors.New("copy s3 set | off | check")
+	return errors.New("copy s3 enable | set | off | check")
 }

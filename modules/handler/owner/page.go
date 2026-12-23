@@ -43,9 +43,15 @@ stops for a moment.</p>{{end}}
 </form>
 <p>Changing these never deletes files.</p>
 <h2>S3 bucket</h2>
+{{if not .S3Enabled}}<p>Not switched on. Switching it on restarts the copy once; after that the
+copy changes between a disk and a bucket without restarting.</p>
+<form method="post" action="/s3"><p><button name="action" value="enable">Switch S3 on</button></p></form>
+{{else}}
+{{if .Moving}}<p><strong>The copy is moving its files; it keeps answering.</strong> Reload to see.</p>{{end}}
+{{if .BackendError}}<p><strong>Could not move: {{.BackendError}}</strong></p>{{end}}
 <p>Keep the files in a bucket of any S3 service (Amazon, MinIO, Cloudflare R2,
-Backblaze B2) instead of on a disk. Encrypted by the app if private, but the
-service's owner can read and delete them.</p>
+Backblaze B2) instead of on a disk. The storage encrypts nothing: whoever runs
+the bucket can read and delete the files.</p>
 <form method="post" action="/s3" autocomplete="off">
 <p><label>Endpoint
 <input name="endpoint" size="50" placeholder="https://s3.eu-west-1.amazonaws.com"
@@ -61,9 +67,11 @@ placeholder="{{if .S3}}unchanged{{end}}"></label></p>
 <p><button name="action" value="check">Try the bucket</button>
 <button name="action" value="use">Use this bucket</button>
 {{if .S3}}<button name="action" value="disk">Back to a disk</button>{{end}}</p>
-<p>Using a bucket copies the files there first, checks them, and restarts the
-copy. The old files stay where they were.</p>
+<p>Using a bucket copies the files there first and checks them while the copy
+keeps answering; writes wait for the last short step. No restart. The old files
+stay where they were.</p>
 </form>
+{{end}}
 </body></html>`))
 
 // Handler serves the page at host only. It refuses a request that names another
@@ -138,8 +146,11 @@ var errChecked = errors.New("the bucket works")
 // s3Action does what the bucket form asked. The secret key is taken from the
 // form, or left as it is when the field is empty.
 func s3Action(ctx context.Context, c *owner.Copy, r *http.Request) error {
+	if r.PostFormValue("action") == "enable" {
+		return c.EnableS3()
+	}
 	if r.PostFormValue("action") == "disk" {
-		return c.UseDisk()
+		return c.UseDisk(ctx)
 	}
 	set, err := storage.LoadSettings(filepath.Join(c.Dir, c.Settings))
 	if err != nil {

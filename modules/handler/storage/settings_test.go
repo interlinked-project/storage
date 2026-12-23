@@ -33,8 +33,8 @@ func TestLimits(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if s.used != 10 {
-		t.Fatal("running total", s.used)
+	if s.used.Load() != 10 {
+		t.Fatal("running total", s.used.Load())
 	}
 	if err := storage.SaveSettings(
 		s.settings, storage.Settings{CapBytes: 100, MinFreePercent: 99},

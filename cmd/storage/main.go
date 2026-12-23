@@ -7,7 +7,7 @@
 //	storage copy [-dir D] [-config F] show|page
 //	storage copy [-dir D] [-config F] set [-cap MB] [-min-free %]
 //	storage copy [-dir D] [-config F] move <folder>
-//	storage copy [-dir D] [-config F] s3 set|off|check [S3 flags]
+//	storage copy [-dir D] [-config F] s3 enable|set|off|check [S3 flags]
 //	storage put URL... <file        prints the blob's name
 //	storage get URL NAME >file
 //
@@ -20,7 +20,8 @@
 // -s3-access-key K, and the secret key in STORE_S3_SECRET (or -s3-secret-stdin),
 // never on the command line. -s3-off goes back to a folder, -s3-check tries the
 // bucket. The copy reads the bucket when it starts: settings only saves it,
-// copy s3 set also copies the files, restarts the copy and checks it.
+// copy s3 set waits until the copy has moved its files. The feature is off
+// until copy s3 enable (STORE_S3=on), which restarts the copy once.
 //
 // copy is for the owner of a computer that runs a copy with Docker Compose. It
 // runs there, not in the container, which cannot change its own disk.
@@ -146,7 +147,7 @@ func settings(args []string) error {
 		}
 	}
 	if changed && (s3.given() || *s3.off) {
-		fmt.Fprintln(os.Stderr, "the copy reads the bucket when it starts: restart it")
+		fmt.Fprintln(os.Stderr, "saved; a copy with STORE_S3=on moves its files by itself within seconds, no restart")
 	}
 	return json.NewEncoder(os.Stdout).Encode(masked(s))
 }
@@ -216,7 +217,7 @@ func copyOnThisComputer(args []string) error {
 		}
 		return c.Set(*capMB, *margin)
 	}
-	return errors.New("copy show | page | set | move <folder> | s3 set|off|check")
+	return errors.New("copy show | page | set | move <folder> | s3 enable|set|off|check")
 }
 
 func show(c *owner.Copy) error {

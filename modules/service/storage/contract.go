@@ -54,4 +54,10 @@ type Status struct {
 	RepairError string    `json:"repair_error,omitempty"`
 	// the running total of what is kept, in bytes
 	Used int64 `json:"used"`
+	// where the files are kept now, for the owner; no keys
+	Backend string `json:"backend,omitempty"`
+	// set while the files are being moved to another backend
+	Moving bool `json:"moving,omitempty"`
+	// what went wrong the last time the owner asked for another backend
+	BackendError string `json:"backend_error,omitempty"`
 }

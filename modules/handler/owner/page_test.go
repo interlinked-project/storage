@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -44,8 +45,13 @@ func bucketPage(t *testing.T) (http.Handler, *owner.Copy, *fakes3.Bucket) {
 		}))
 	t.Cleanup(status.Close)
 	c := &owner.Copy{Dir: t.TempDir(), Config: owner.Config{
-		Settings: "s.json", Status: status.URL,
+		Settings: "s.json", Status: status.URL, EnvFile: ".env",
 	}}
+	if err := os.WriteFile(
+		filepath.Join(c.Dir, ".env"), []byte("STORE_S3=on\n"), 0o600,
+	); err != nil {
+		t.Fatal(err)
+	}
 	secret := storage.S3Settings{
 		Endpoint: bucket.URL, Region: "us-east-1", Bucket: "bucket",
 		AccessKey: "AKIAEXAMPLE", SecretKey: "very-secret-value",
@@ -99,5 +105,20 @@ func TestTheBucketFormChecksWithTheKeptSecret(t *testing.T) {
 	h.ServeHTTP(w, r)
 	if !strings.Contains(w.Body.String(), "must be https") {
 		t.Fatal("an unsafe endpoint was taken:", w.Body.String())
+	}
+}
+
+func TestWithTheFlagOffThePageOffersOnlyToSwitchItOn(t *testing.T) {
+	h, c, _ := bucketPage(t)
+	if err := os.WriteFile(filepath.Join(c.Dir, ".env"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r := httptest.NewRequest("GET", "/", nil)
+	r.Host = "127.0.0.1:1"
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	body := w.Body.String()
+	if !strings.Contains(body, "Switch S3 on") || strings.Contains(body, `name="secret_key"`) {
+		t.Fatal(body)
 	}
 }

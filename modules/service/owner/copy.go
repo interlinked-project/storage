@@ -87,6 +87,11 @@ func (c *Copy) Folder() (string, error) {
 // setFolder changes the one line of the environment file that names the folder;
 // the rest, which may hold keys, is kept byte for byte.
 func (c *Copy) setFolder(folder string) error {
+	return c.setEnv(c.FolderKey, filepath.ToSlash(folder))
+}
+
+// setEnv sets one line of the environment file, or removes it for "".
+func (c *Copy) setEnv(key, value string) error {
 	path := c.path(c.EnvFile)
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -94,15 +99,15 @@ func (c *Copy) setFolder(folder string) error {
 	}
 	var out bytes.Buffer
 	for line := range strings.Lines(string(data)) {
-		if !strings.HasPrefix(line, c.FolderKey+"=") {
+		if !strings.HasPrefix(line, key+"=") {
 			out.WriteString(line)
 		}
 	}
-	if folder != "" {
+	if value != "" {
 		if out.Len() > 0 && !bytes.HasSuffix(out.Bytes(), []byte("\n")) {
 			out.WriteByte('\n')
 		}
-		fmt.Fprintf(&out, "%s=%s\n", c.FolderKey, filepath.ToSlash(folder))
+		fmt.Fprintf(&out, "%s=%s\n", key, value)
 	}
 	return atomicfile.Write(path, out.Bytes())
 }
@@ -122,8 +127,27 @@ func (c *Copy) status() (storage.Status, error) {
 	return s, json.NewDecoder(res.Body).Decode(&s)
 }
 
+// S3On says whether the S3 feature is switched on for the copy: STORE_S3=on in
+// its environment file.
+func (c *Copy) S3On() bool {
+	data, err := os.ReadFile(c.path(c.EnvFile))
+	if err != nil {
+		return false
+	}
+	on := false
+	for line := range strings.Lines(string(data)) {
+		if v, ok := strings.CutPrefix(strings.TrimSpace(line), "STORE_S3="); ok {
+			on = v == "on"
+		}
+	}
+	return on
+}
+
 // State is what the owner sees.
 type State struct {
+	S3Enabled    bool   // the feature is switched on
+	Moving       bool   // the copy is moving its files to another place
+	BackendError string // why the last request for another place failed
 	storage.Settings
 	Folder      string // "" while it is a Docker volume
 	Bucket      string // where the files are, "" while they are not in a bucket
@@ -135,16 +159,18 @@ type State struct {
 func (c *Copy) Show() (State, error) {
 	var s State
 	var err error
+	s.S3Enabled = c.S3On()
 	s.Settings, err = storage.LoadSettings(c.path(c.Settings))
 	if err != nil {
 		return s, err
 	}
 	if s.S3 != nil {
-		if bucket, err := storage.NewS3(*s.S3); err == nil {
-			s.Bucket = bucket.Describe()
-		}
 		status, err := c.status()
-		s.Used = status.Used
+		s.Used, s.Moving, s.BackendError = status.Used, status.Moving, status.BackendError
+		if bucket, berr := storage.NewS3(*s.S3); berr == nil &&
+			status.Backend == bucket.Describe() {
+			s.Bucket = status.Backend
+		}
 		return s, err
 	}
 	if s.Folder, err = c.Folder(); err != nil {

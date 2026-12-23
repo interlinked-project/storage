@@ -1,92 +1,43 @@
 package owner
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"time"
 
-	"github.com/interlinked-project/storage/modules/internal"
 	"github.com/interlinked-project/storage/modules/service/storage"
 )
 
-// current is where the copy keeps its files now: its bucket, its folder, or
-// a copy of its Docker volume in a temporary folder. cleanup removes that.
-func (c *Copy) current(
-	ctx context.Context, set storage.Settings,
-) (from storage.Backend, cleanup func(), err error) {
-	cleanup = func() {}
-	if set.S3 != nil {
-		from, err = storage.NewS3(*set.S3)
-		return from, cleanup, err
+// storageWatch is how often a copy looks at its settings; see handler.
+var storageWatch = 5 * time.Second
+
+// MoveWait is how long the owner's tool waits for a copy to move its files.
+var MoveWait = 30 * time.Minute
+
+// EnableS3 switches the S3 feature on for the copy: it needs one restart,
+// because the feature is read when the copy starts. After that the copy changes
+// between a disk and a bucket without restarting.
+func (c *Copy) EnableS3() error {
+	if c.S3On() {
+		return errors.New("S3 is already switched on")
 	}
-	folder, err := c.Folder()
-	if err != nil {
-		return nil, cleanup, err
+	if err := c.setEnv("STORE_S3", "on"); err != nil {
+		return err
 	}
-	if folder != "" {
-		return storage.Disk{Dir: folder}, cleanup, nil
-	}
-	tmp, err := os.MkdirTemp("", "storage-copy-")
-	if err != nil {
-		return nil, cleanup, err
-	}
-	cleanup = func() { _ = os.RemoveAll(tmp) }
-	if _, err := c.compose("cp", c.Service+":/data/.", tmp); err != nil {
-		cleanup()
-		return nil, func() {}, err
-	}
-	return storage.Disk{Dir: tmp}, cleanup, nil
+	c.Log("restarting the copy once; the other copies serve meanwhile")
+	return c.up()
 }
 
-// Transfer puts into to every file that from holds and to lacks or holds
-// differently, then reads each back and checks it. It returns how many files
-// and bytes to holds in the end. Nothing is deleted anywhere.
-func Transfer(
-	ctx context.Context, from, to storage.Backend,
-) (files int, size int64, err error) {
-	for _, kind := range storage.Kinds {
-		entries, err := from.List(ctx, kind)
-		if err != nil {
-			return 0, 0, err
-		}
-		for _, e := range entries {
-			data, err := from.Get(ctx, kind, e.Name)
-			if err != nil {
-				return 0, 0, err
-			}
-			if kind == internal.Blobs && storage.HashHex(data) != e.Name {
-				return 0, 0, fmt.Errorf(
-					"%s/%s does not match its fingerprint", kind, e.Name[:8],
-				)
-			}
-			held, err := to.Get(ctx, kind, e.Name)
-			if errors.Is(err, storage.ErrNotFound) || err == nil &&
-				!bytes.Equal(held, data) {
-				if err = to.Put(ctx, kind, e.Name, data); err != nil {
-					return 0, 0, err
-				}
-				if held, err = to.Get(ctx, kind, e.Name); err == nil &&
-					!bytes.Equal(held, data) {
-					err = fmt.Errorf("%s/%s differs after writing", kind, e.Name[:8])
-				}
-			}
-			if err != nil {
-				return 0, 0, err
-			}
-			files++
-			size += int64(len(data))
-		}
+// UseS3 checks the bucket and writes it into the settings. The running copy
+// sees the change, copies to the bucket what the bucket lacks, checks each
+// file, and swaps, with no restart; reads go on from the old place meanwhile.
+// If the copy cannot do it, the old settings come back and the reason is
+// returned. Nothing is deleted anywhere.
+func (c *Copy) UseS3(ctx context.Context, cfg storage.S3Settings) error {
+	if !c.S3On() {
+		return storage.ErrS3Off
 	}
-	return files, size, nil
-}
-
-// UseS3 checks the bucket, copies what the copy keeps into it, points the copy
-// at it and restarts it. The old files stay where they are. If anything fails
-// the copy is left as it was.
-func (c *Copy) UseS3(ctx context.Context, cfg storage.S3Settings) (err error) {
 	bucket, err := storage.NewS3(cfg)
 	if err != nil {
 		return err
@@ -94,72 +45,76 @@ func (c *Copy) UseS3(ctx context.Context, cfg storage.S3Settings) (err error) {
 	if err := bucket.Check(ctx); err != nil {
 		return fmt.Errorf("the bucket does not work: %w", err)
 	}
-	set, err := storage.LoadSettings(c.path(c.Settings))
+	before, err := storage.LoadSettings(c.path(c.Settings))
 	if err != nil {
 		return err
 	}
-	from, cleanup, err := c.current(ctx, set)
-	if err != nil {
-		return err
-	}
-	defer cleanup()
-	c.Log("copying the files to the bucket")
-	files, size, err := Transfer(ctx, from, bucket)
-	if err != nil {
-		return fmt.Errorf("nothing is switched: %w", err)
-	}
-	c.Log(fmt.Sprintf("%d files copied and checked", files))
-	return c.switchTo(set, &cfg, size)
+	return c.changeBackend(ctx, before, &cfg, func(s storage.Status) bool {
+		return s.Backend == bucket.Describe()
+	})
 }
 
 // UseDisk points the copy back at its folder or Docker volume. What the bucket
-// holds stays there. The copy then fills what it lacks from the other copies.
-func (c *Copy) UseDisk() error {
-	set, err := storage.LoadSettings(c.path(c.Settings))
+// holds stays there, and the disk gets what it lacks from it.
+func (c *Copy) UseDisk(ctx context.Context) error {
+	before, err := storage.LoadSettings(c.path(c.Settings))
 	if err != nil {
 		return err
 	}
-	if set.S3 == nil {
+	if before.S3 == nil {
 		return errors.New("the copy already keeps its files on a disk")
 	}
-	return c.switchTo(set, nil, 0)
+	bucket, err := storage.NewS3(*before.S3)
+	if err != nil {
+		return err
+	}
+	return c.changeBackend(ctx, before, nil, func(s storage.Status) bool {
+		return s.Backend != bucket.Describe()
+	})
 }
 
-// switchTo saves the settings with the bucket (nil for a disk), restarts the
-// copy and waits for it to answer with at least size bytes. If it does not,
-// the old settings come back.
-func (c *Copy) switchTo(
-	before storage.Settings, bucket *storage.S3Settings, size int64,
-) (err error) {
-	next := before
-	next.S3 = bucket
-	if err = storage.SaveSettings(c.path(c.Settings), next); err != nil {
+// changeBackend saves the settings and waits for the running copy to be where
+// they say. It puts the old settings back if the copy says it could not.
+func (c *Copy) changeBackend(
+	ctx context.Context, before storage.Settings, next *storage.S3Settings,
+	arrived func(storage.Status) bool,
+) error {
+	stale := ""
+	if old, err := c.status(); err == nil {
+		stale = old.BackendError
+	}
+	saved := time.Now()
+	after := before
+	after.S3 = next
+	if err := storage.SaveSettings(c.path(c.Settings), after); err != nil {
 		return err
 	}
-	defer func() {
-		if err == nil {
-			return
-		}
-		_ = storage.SaveSettings(c.path(c.Settings), before)
-		if _, back := c.compose("restart", c.Service); back != nil {
-			err = errors.Join(
-				err, fmt.Errorf("and the copy did not start again: %w", back),
-			)
-		}
-	}()
-	c.Log("restarting the copy; the other copies serve meanwhile")
-	if _, err = c.compose("restart", c.Service); err != nil {
-		return err
-	}
-	for range 30 {
-		var status storage.Status
-		if status, err = c.status(); err == nil {
-			if status.Used < size {
-				return errors.New("the copy does not see the files in the bucket")
-			}
+	ctx, stop := context.WithTimeout(ctx, MoveWait)
+	defer stop()
+	// an error from an earlier try may still be shown until the copy looks at the
+	// settings again
+	c.Log("the copy moves its files; it keeps answering meanwhile")
+	var last error
+	for {
+		status, err := c.status()
+		switch {
+		case err != nil:
+			last = err
+		case status.BackendError != "" &&
+			(status.BackendError != stale || time.Since(saved) > 3*storageWatch):
+			_ = storage.SaveSettings(c.path(c.Settings), before)
+			return errors.New("nothing is changed: " + status.BackendError)
+		case arrived(status) && !status.Moving:
 			return nil
 		}
-		time.Sleep(time.Second)
+		select {
+		case <-ctx.Done():
+			// the copy may still be moving: leave the settings, say so
+			return errors.Join(
+				errors.New("the copy has not finished moving; it goes on, look "+
+					"at the status again later"), last,
+			)
+		case <-time.After(time.Second):
+		}
 	}
-	return err
 }

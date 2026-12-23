@@ -65,7 +65,7 @@ func (s *server) fetchBlob(
 	if !internal.ValidName.MatchString(name) {
 		return nil
 	}
-	if _, err := s.store.Size(ctx, internal.Blobs, name); err == nil {
+	if _, err := s.be().Size(ctx, internal.Blobs, name); err == nil {
 		return nil
 	}
 	for _, peer := range peers {
@@ -132,19 +132,13 @@ func Serve(
 	who storage.Signer,
 	self, settings string,
 ) error {
-	set, err := storage.LoadSettings(settings)
-	if err != nil {
-		return err // a bucket that is mistyped must not become a folder
+	if _, err := storage.LoadSettings(settings); err != nil {
+		return err
 	}
-	var store storage.Backend = storage.Disk{Dir: dir}
-	if set.S3 != nil {
-		if store, err = storage.NewS3(*set.S3); err != nil {
-			return err
-		}
-	}
-	s := newServerOn(store, app, who, self)
+	s := newServerOn(storage.Disk{Dir: dir}, app, who, self)
 	s.settings = settings
-	slog.Info("keeping files in", "where", store.Describe())
+	slog.Info("keeping files in", "where", s.be().Describe(), "s3", s.s3)
 	go s.Run(ctx, RepairEvery)
+	go s.Watch(ctx, WatchEvery)
 	return httpx.Serve(ctx, addr, s.handler())
 }

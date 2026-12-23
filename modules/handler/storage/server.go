@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/interlinked-project/storage/modules/internal"
@@ -22,8 +23,7 @@ import (
 const maxFile = 6 << 20 // a sealed file of up to 5 MB, with room
 
 type server struct {
-	store storage.Backend
-	app   storage.Directory
+	app storage.Directory
 	// who signs requests to the other copies when repairing; none means only
 	// blobs are repaired, which anyone may read
 	who storage.Signer
@@ -34,10 +34,25 @@ type server struct {
 	repairError string
 	// the owner's settings file, "" for the defaults
 	settings string
-	// one writer at a time: used is the running total of what is kept, and a
-	// record compares revisions first
-	mu   sync.Mutex
-	used int64
+	// one writer at a time: a record compares revisions first. A move to another
+	// backend holds it, so writers wait while the files are copied.
+	mu sync.Mutex
+	// the running total of what is kept, in bytes
+	used atomic.Int64
+	// the backend is swapped under swap, once the files are in the new one
+	swap  sync.RWMutex
+	store storage.Backend
+	// the disk, which a copy goes back to when the owner takes the bucket away
+	disk storage.Backend
+	// the state of the owner's last request for a backend, under info
+	info         sync.Mutex
+	current      *storage.S3Settings // the bucket in use, nil for the disk
+	backendError string
+	moving       atomic.Bool
+	// s3 says whether the S3 feature is switched on, open makes a backend
+	// for a bucket after trying it
+	s3   bool
+	open func(context.Context, storage.S3Settings) (storage.Backend, error)
 }
 
 // Handler serves one copy kept in dir. Anyone reads blobs; everything else is
@@ -62,7 +77,10 @@ func newServerOn(
 	if err != nil {
 		slog.Error("cannot add up what is kept", "error", err)
 	}
-	return &server{store: store, app: app, who: who, self: self, used: used}
+	s := &server{store: store, disk: store, app: app, who: who, self: self,
+		s3: storage.S3Enabled(), open: openBucket}
+	s.used.Store(used)
+	return s
 }
 
 func (s *server) handler() http.Handler {
@@ -122,7 +140,7 @@ func requestName(w http.ResponseWriter, r *http.Request) (string, bool) {
 func (s *server) send(
 	w http.ResponseWriter, r *http.Request, kind, name string,
 ) {
-	data, err := s.store.Get(r.Context(), kind, name)
+	data, err := s.be().Get(r.Context(), kind, name)
 	switch {
 	case errors.Is(err, storage.ErrNotFound):
 		http.NotFound(w, r)
@@ -163,7 +181,7 @@ func (s *server) keepBlob(
 ) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	switch _, err := s.store.Size(ctx, internal.Blobs, name); {
+	switch _, err := s.be().Size(ctx, internal.Blobs, name); {
 	case err == nil:
 		return nil
 	case !errors.Is(err, storage.ErrNotFound):
@@ -210,7 +228,7 @@ func (s *server) keepRecord(
 ) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	old, err := s.store.Get(ctx, internal.Records, name)
+	old, err := s.be().Get(ctx, internal.Records, name)
 	switch {
 	case errors.Is(err, storage.ErrNotFound):
 	case err != nil:
@@ -230,7 +248,7 @@ func (s *server) keepRecord(
 }
 
 func (s *server) list(w http.ResponseWriter, r *http.Request, _ []byte) {
-	entries, err := s.store.List(r.Context(), internal.Records)
+	entries, err := s.be().List(r.Context(), internal.Records)
 	if err != nil {
 		fail(w, "cannot list", err)
 		return

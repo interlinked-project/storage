@@ -20,17 +20,17 @@ func (s *server) write(
 	if err != nil {
 		slog.Error("using the default limits", "error", err)
 	}
-	old, err := s.store.Size(ctx, kind, name)
+	old, err := s.be().Size(ctx, kind, name)
 	if err != nil && !errors.Is(err, storage.ErrNotFound) {
 		return err
 	}
 	grows := int64(len(data)) - old
-	if capped && s.used+grows > set.CapBytes {
+	if capped && s.used.Load()+grows > set.CapBytes {
 		return errFull
 	}
 	if set.MinFreePercent > 0 {
 		// a bucket is not a drive: it has no margin to keep
-		free, total, ok, err := s.store.Drive()
+		free, total, ok, err := s.be().Drive()
 		if err != nil {
 			return err
 		}
@@ -38,9 +38,9 @@ func (s *server) write(
 			return errFull
 		}
 	}
-	if err := s.store.Put(ctx, kind, name, data); err != nil {
+	if err := s.be().Put(ctx, kind, name, data); err != nil {
 		return err
 	}
-	s.used += grows
+	s.used.Add(grows)
 	return nil
 }

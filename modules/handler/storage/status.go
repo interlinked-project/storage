@@ -10,8 +10,8 @@ import (
 )
 
 func (s *server) noteRepair(err error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.info.Lock()
+	defer s.info.Unlock()
 	s.repairedAt, s.repairError = time.Now().UTC(), ""
 	if err != nil {
 		s.repairError = err.Error()
@@ -30,7 +30,7 @@ func (s *server) status(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		out.FilesExpected++
-		if _, err := s.store.Size(
+		if _, err := s.be().Size(
 			r.Context(), internal.Blobs, name,
 		); err == nil {
 			out.FilesHeld++
@@ -38,9 +38,12 @@ func (s *server) status(w http.ResponseWriter, r *http.Request) {
 			out.Missing = append(out.Missing, name[:8])
 		}
 	}
-	s.mu.Lock()
-	out.RepairedAt, out.RepairError, out.Used =
-		s.repairedAt, s.repairError, s.used
-	s.mu.Unlock()
+	s.info.Lock()
+	out.RepairedAt, out.RepairError = s.repairedAt, s.repairError
+	out.BackendError = s.backendError
+	s.info.Unlock()
+	out.Used = s.used.Load()
+	out.Backend = s.be().Describe()
+	out.Moving = s.moving.Load()
 	httpx.WriteJSON(w, out)
 }
